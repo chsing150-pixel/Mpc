@@ -11,60 +11,119 @@ jobs:
     steps:
       - name: Configure Core RDP Settings
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
           netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
 
-          # Allow incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
-
-          # Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
+          Restart-Service -Name "TermService" -Force
 
       - name: Create RDP User with Secure Password
         run: |
           Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-          }
-          $rawPassword = @()
-          $rawPassword +=$charSet.Upper | Get-Random -Count 4
-          $rawPassword +=$charSet.Lower | Get-Random -Count 4
-          $rawPassword +=$charSet.Number | Get-Random -Count 4
-          $rawPassword +=$charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-          $securePass = ConvertTo-SecureString$password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
 
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+          $upper = [char[]](65..90)
+          $lower = [char[]](97..122)
+          $digits = [char[]](48..57)
+          $symbols = [char[]]('!','@','#','$','%','^','*','+','=')
 
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
+          $pool = @()
+          $pool += $upper | Get-Random -Count 4
+          $pool += $lower | Get-Random -Count 4
+          $pool += $digits | Get-Random -Count 4
+          $pool += $symbols | Get-Random -Count 4
+
+          $password = -join ($pool | Get-Random -Count $pool.Count)
+          $securePass = ConvertTo-SecureString -String $password -AsPlainText -Force
+
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -ErrorAction Stop
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction Stop
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction Stop
+
+          "RDP_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install Tailscale
         run: |
-          $page = Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/" -UseBasicParsing
-          $match = [regex]::Match($page.Content, 'tailscale-setup-[0-9]+\.[0-9]+\.[0-9]+-amd64\.msi')
-          if (-not $match.Success) {
-              Write-Error "Could not find Tailscale MSI link on pkgs.tailscale.com/stable/."
-              exit 1
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $msiPath = Join-Path $env:TEMP "tailscale-setup.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $msiPath -UseBasicParsing
+          $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
+          Remove-Item -Path $msiPath -Force -ErrorAction SilentlyContinue
+
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "MSI installation failed with exit code $($proc.ExitCode)"
+            exit 1
           }
 
-          $tsUrl = "https://pkgs.tailscale.com/stable/$($match.Value)"
-          $installerPath = Join
+          $exePath = Get-ChildItem -Path "C:\Program Files", "C:\Program Files (x86)" -Filter "tailscale.exe" -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty FullName -First 1
+
+          if (-not $exePath) {
+            Write-Error "tailscale.exe not found after installation."
+            exit 1
+          }
+
+          "TS_EXE=$exePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Establish Tailscale Connection
+        run: |
+          $tsExe = $env:TS_EXE
+          if (-not $tsExe -or -not (Test-Path -Path $tsExe)) {
+            Write-Error "tailscale.exe path is missing."
+            exit 1
+          }
+
+          Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          & $tsExe up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-runner-$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "tailscale up failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+
+          $tsIP = ""
+          for ($i = 0; $i -lt 15; $i++) {
+            $ips = & $tsExe ip -4 2>$null
+            if ($LASTEXITCODE -eq 0 -and $ips) {
+              $tsIP = ($ips | Select-Object -First 1).ToString().Trim()
+              if ($tsIP) {
+                break
+              }
+            }
+            Start-Sleep -Seconds 4
+          }
+
+          if (-not $tsIP) {
+            Write-Error "Tailscale IPv4 address was not assigned."
+            exit 1
+          }
+
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Checking RDP port 3389 on $env:TAILSCALE_IP"
+          $check = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $check.TcpTestSucceeded) {
+            Write-Error "RDP port 3389 is not reachable on $env:TAILSCALE_IP"
+            exit 1
+          }
+          Write-Host "RDP port 3389 is open and reachable."
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "=================="
+
+          while ($true) {
+            $now = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$now] RDP active. Cancel workflow to stop."
+            Start-Sleep -Seconds 300
+          }
