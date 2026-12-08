@@ -59,33 +59,37 @@ jobs:
 
       - name: Install Tailscale
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP/tailscale.msi"
+          $tsZipUrl = "https://pkgs.tailscale.com/stable/tailscale-ipn-1.82.0-amd64.zip"
+          $zipPath = "$env:TEMP/tailscale.zip"
+          $tsDir = "C:\Tailscale"
 
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          Invoke-WebRequest -Uri $tsZipUrl -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $tsDir -Force
+          Remove-Item $zipPath -Force
+
+          $foundExe = Get-ChildItem -Path $tsDir -Filter "tailscale.exe" -Recurse | Select-Object -First 1
+          if (-not $foundExe) {
+              Write-Error "tailscale.exe not found in extracted zip."
+              exit 1
+          }
+          echo "TS_BIN_DIR=$($foundExe.DirectoryName)" >> $env:GITHUB_ENV
 
       - name: Establish Tailscale Connection
         run: |
-          $tsExe = @(
-            "$env:ProgramFiles\Tailscale\tailscale.exe",
-            "${env:ProgramFiles(x86)}\Tailscale\tailscale.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $tsExe = Join-Path $env:TS_BIN_DIR "tailscale.exe"
+          $tsDaemon = Join-Path $env:TS_BIN_DIR "tailscaled.exe"
 
-          if (-not $tsExe) {
-            Write-Error "tailscale.exe was not found after installation."
-            exit 1
+          if (Test-Path $tsDaemon) {
+              Start-Process -FilePath $tsDaemon -WindowStyle Hidden
+              Start-Sleep -Seconds 3
           }
 
-          # Bring up Tailscale with the provided auth key and set a unique hostname
           & $tsExe up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
 
-          # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & $tsExe ip -4
+              $tsIP = & $tsExe ip -4 2>$null
               Start-Sleep -Seconds 5
               $retries++
           }
