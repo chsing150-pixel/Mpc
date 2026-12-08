@@ -62,4 +62,9 @@ jobs:
           $page = Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/" -UseBasicParsing
           $match = [regex]::Match($page.Content, 'tailscale-setup-[0-9]+\.[0-9]+\.[0-9]+-amd64\.msi')
           if (-not $match.Success) {
-              Write-Error "Could not find Tailscale MSI link on pkgs.tailscale.com/stable
+              Write-Error "Could not find Tailscale MSI link on pkgs.tailscale.com/stable/."
+              exit 1
+          }
+
+          $tsUrl = "https://pkgs.tailscale.com/stable/$($match.Value)"
+          $installerPath = Join
